@@ -3,8 +3,8 @@
 An [agent skill](https://github.com/vercel-labs/skills) that converts a web page URL into a clean A4 PDF:
 
 - **Content-aware page breaks** — images, tables, code blocks, and headings are not cut in half at page boundaries.
-- **Frame border on every page** — the content area is outlined with a thin frame that closes right below where each page's content ends, so whitespace that is not part of the web page (pagination gaps, the final page's tail) stays outside the frame. Its bottom edge is a gentle wave while the page continues overleaf, and a straight rule on the final page.
-- **PC / SP rendering** — the agent asks whether you want the PC version (MacBook Pro 14″ width, 1512px), the SP version (iPhone 16 width, 393px with mobile emulation), or both. PDF pages keep the A4 aspect ratio while being sized to that width, so responsive breakpoints and JS-measured layouts print exactly as in a browser.
+- **Frame border on every page** — the content area is outlined with a thin frame that closes right below where each page's content ends, so whitespace that is not part of the web page (pagination gaps, the final page's tail) stays outside the frame. Its horizontal edges become gentle waves wherever the content runs on to the next sheet, and straight rules at the start and end of the document. Pages are numbered `n / total` below the frame.
+- **PC / SP rendering** — before converting, the agent asks which layout width (PC = MacBook Pro 14″ 1512px, SP = iPhone 16 393px, or both) and which orientation (A4 portrait or landscape) you want, unless you already said. PDF pages keep the A4 aspect ratio while being sized to that width, so responsive breakpoints and JS-measured layouts print exactly as in a browser.
 - **localhost support** — works with local dev servers (`localhost:3000/access`), since the conversion runs on your machine.
 
 ## Install
@@ -36,6 +36,10 @@ node url-to-pdf.mjs localhost:3000/access -o access.pdf
 ```
 
 See [skills/url-to-pdf/SKILL.md](skills/url-to-pdf/SKILL.md) for all options.
+
+## Sending by email
+
+Image-heavy captures can exceed the ~35MB limit most mail servers enforce. Pass `--max-size 33` (or ask the agent for a PDF you can email) and the pages are rasterized at progressively lower resolution until the file fits — at the cost of selectable text.
 
 ## Limitations
 

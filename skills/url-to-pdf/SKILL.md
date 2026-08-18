@@ -9,7 +9,8 @@ Converts a web page into an A4 PDF where:
 
 - content is **not cut mid-element** at page breaks (images, tables, code blocks, headings stay intact),
 - every page has a **thin gray frame** around the content area, and on each page the frame **closes right below where that page's content ends** — whitespace that is not part of the web page (pagination gaps, the final page's tail) stays outside the frame, so the PDF margin is never mistaken for the page's own whitespace,
-- the frame's **bottom edge is a gentle wave while the page continues overleaf**, and a straight rule on the final page,
+- the frame's **horizontal edges are gentle waves wherever the content runs on** — a wave below when the page continues overleaf, a wave above when it continues from the previous page, and straight rules at the very start and end of the document,
+- pages are numbered (`n / total`) below the frame,
 - the page is rendered at a real device width — **PC** (MacBook Pro 14″, 1512px) or **SP** (iPhone 16, 393px with mobile emulation) — and the PDF pages keep the chosen aspect ratio (A4 by default) while being sized to that width, so JS-measured layouts, responsive breakpoints, and vw-based sections come out exactly as in a browser,
 - **localhost URLs work** (the script runs on the local machine), e.g. `localhost:3000/access`.
 
@@ -28,7 +29,12 @@ If Playwright's Chromium is already installed on this machine, the second comman
 
 ## Workflow
 
-1. **Ask the user which version to render** (skip if they already said): **PC**(MacBook Pro 14インチ幅, 1512px), **SP**(iPhone 16幅, 393px・モバイルエミュレーション), or **両方**. If the user plans to print the PDF (or asks for larger print output), also offer **A4横**(`--landscape`) — the same layout prints about 1.5× larger than portrait.
+1. **Settle the format before doing anything else.** The result differs completely by layout width and orientation, so unless the user has already stated BOTH, ask in one message and wait for the answer — do not guess, and do not start pass 1 first:
+
+   - **端末**: **PC**(MacBook Pro 14インチ幅 1512px) / **SP**(iPhone 16幅 393px・モバイルエミュレーション) / **両方**
+   - **向き**: **A4縦** / **A4横**(`--landscape`。同じ内容が縦の約1.5倍の大きさで印刷される)
+
+   If only one of the two is missing, ask just for that one. "PDF化して" alone specifies neither.
 2. **Pass 1 — analyze.** Run with `--plan`:
 
    ```bash
@@ -74,6 +80,8 @@ node scripts/url-to-pdf.mjs <url> --device pc [-o output.pdf] [options]
 | `--auth <user:pass>` | none | HTTP Basic auth credentials. Alternatives: `URL_TO_PDF_AUTH` env var, or `http://user:pass@host/...` in the URL |
 | `--wait <ms>` | `0` | Extra wait after load — use `3000` for SPAs that render late |
 | `--timeout <ms>` | `30000` | Navigation timeout |
+| `--max-size <MB>` | off | If the finished PDF is larger, shrink it to fit by rasterizing pages (see "Sending by email") |
+| `--no-page-numbers` | off | Suppress the `n / total` page numbers |
 | `--landscape` | off | Landscape (A4横) pages — prints larger on A4 paper; suffix outputs `-yoko.pdf` or similar when generating both orientations |
 | `--no-frame` | off | Skip the frame border |
 | `--scale <0.1-2>` | auto | Print scale; auto-computed so the print layout width equals the device/width setting |
@@ -93,6 +101,16 @@ If the script fails with `HTTP 401 Unauthorized`:
 
 3. Do not repeat the password back in your reply, do not write it to any file, and do not persist it anywhere after the run.
 
+## Sending by email
+
+The script always prints the output size. Image-heavy pages easily exceed the ~35MB limit most mail servers enforce, so when the user intends to email the PDF (or the output is over ~35MB), re-run with a limit just under it:
+
+```bash
+node scripts/url-to-pdf.mjs <url> --max-size 33 -o out.pdf
+```
+
+Pages are then rasterized to JPEG at progressively lower resolution until the file fits. **Tell the user that text in a compressed PDF is no longer selectable or searchable** — so only use `--max-size` when the size actually matters. If even the lowest setting cannot reach the limit, the script says so; suggest splitting the page range or sending a link instead.
+
 ## Troubleshooting
 
 - **`Could not connect to http://localhost:...`** — the dev server is not running. Ask the user to start it (or start it yourself if the project is open), then retry.
@@ -100,3 +118,4 @@ If the script fails with `HTTP 401 Unauthorized`:
 - **`HTTP 401 Unauthorized`** — the page is behind HTTP Basic auth; follow "Authentication (HTTP Basic)" above.
 - **Form/cookie/SSO login pages** — not supported; the headless browser has no session cookies. Tell the user this limitation instead of retrying.
 - **A single element taller than one page** (e.g. a huge image) — cannot avoid being split; this is a CSS pagination constraint, not an error.
+- **A gray band across the bottom of a parallax photo** — a known Chromium limitation: an image positioned outside its clipping container (`position: absolute` inside `overflow: hidden`) renders correctly on screen but is partly dropped by the PDF pipeline. The skill already re-bakes images to print resolution, which fixes most cases; if a band remains, the reliable fix is on the site side — disable the parallax offset under `@media print`.

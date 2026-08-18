@@ -5,7 +5,7 @@
 // - supports localhost URLs (runs on the local machine)
 
 import { chromium } from 'playwright';
-import { LineCapStyle, PDFDocument, rgb } from 'pdf-lib';
+import { LineCapStyle, PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createRequire } from 'node:module';
@@ -31,6 +31,10 @@ Options:
                         plan.json (break candidates) into <dir>; no PDF output
   --breaks <ids>        Pass 2: force page breaks before the given candidate
                         ids from plan.json (requires --plan <dir>)
+  --max-size <MB>       If the PDF exceeds <MB>, shrink it to fit by
+                        rasterizing pages (e.g. 33 for a 35MB mail limit).
+                        Text stops being selectable — only used when needed
+  --no-page-numbers     Do not print "n / total" below the frame
   --no-frame            Do not draw the frame border
   --scale <n>           Print scale 0.1-2 (advanced; pages are already sized
                         to the device width, so usually leave unset)
@@ -51,6 +55,8 @@ function parseArgs(argv) {
     auth: null,
     device: 'pc',
     width: null,
+    maxSize: null,
+    pageNumbers: true,
     plan: null,
     breaks: null,
   };
@@ -90,6 +96,12 @@ function parseArgs(argv) {
         break;
       case '--width':
         opts.width = Number(argv[++i]);
+        break;
+      case '--max-size':
+        opts.maxSize = Number(argv[++i]);
+        break;
+      case '--no-page-numbers':
+        opts.pageNumbers = false;
         break;
       case '--plan':
         opts.plan = argv[++i];
@@ -144,6 +156,101 @@ function defaultOutput(url, device) {
       .replace(/[^a-zA-Z0-9._-]+/g, '-')
       .replace(/^-+|-+$/g, '') || 'page';
   return `${name}-${device}.pdf`;
+}
+
+// Shrink an oversized PDF to fit `maxBytes` by rasterizing each page to JPEG
+// and rebuilding the document, stepping down resolution/quality until it fits.
+// Text stops being selectable, so this only runs when the PDF is too large to
+// send. Returns the smallest attempt made, or null if rasterizing failed.
+async function compressToFit(pdfBytes, maxBytes) {
+  const require = createRequire(import.meta.url);
+  const pdfjsDir = path.dirname(require.resolve('pdfjs-dist/package.json'));
+  const [pdfSrc, workerSrc] = await Promise.all([
+    readFile(path.join(pdfjsDir, 'build', 'pdf.min.mjs'), 'utf8'),
+    readFile(path.join(pdfjsDir, 'build', 'pdf.worker.min.mjs'), 'utf8'),
+  ]);
+  // Same loopback-server trick as detectContentEnds: large PDFs crash the
+  // renderer when passed through the devtools protocol.
+  const server = http.createServer((req, res) => {
+    if (req.url === '/doc.pdf') {
+      res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': pdfBytes.length });
+      res.end(Buffer.from(pdfBytes));
+    } else {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<!doctype html><title>pdf</title>');
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const worker = await chromium.launch();
+  const page = await worker.newPage();
+  try {
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    const numPages = await page.evaluate(
+      async ({ pdfSrc, workerSrc }) => {
+        const blobUrl = (src) => URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+        const pdfjs = await import(blobUrl(pdfSrc));
+        pdfjs.GlobalWorkerOptions.workerSrc = blobUrl(workerSrc);
+        const bytes = new Uint8Array(await (await fetch('/doc.pdf')).arrayBuffer());
+        window.__doc = await pdfjs.getDocument({ data: bytes }).promise;
+        return window.__doc.numPages;
+      },
+      { pdfSrc, workerSrc },
+    );
+    // Tried best-first, stopping at the first that fits, so the output keeps as
+    // much quality as the size budget allows. scale 1 = 72dpi of the page's own
+    // size; these pages are already sized to the device width, so scale 3 lands
+    // near 450dpi and scale 2 near 300dpi once printed on A4.
+    const PRESETS = [
+      { scale: 3.0, quality: 0.94, label: '3.0x / q94' },
+      { scale: 2.4, quality: 0.9, label: '2.4x / q90' },
+      { scale: 2.0, quality: 0.86, label: '2.0x / q86' },
+      { scale: 1.6, quality: 0.8, label: '1.6x / q80' },
+      { scale: 1.25, quality: 0.72, label: '1.25x / q72' },
+      { scale: 1.0, quality: 0.65, label: '1.0x / q65' },
+      { scale: 0.8, quality: 0.55, label: '0.8x / q55' },
+    ];
+    let best = null;
+    for (const preset of PRESETS) {
+      const out = await PDFDocument.create();
+      for (let n = 1; n <= numPages; n++) {
+        const tile = await page.evaluate(
+          async ({ n, scale, quality }) => {
+            const pg = await window.__doc.getPage(n);
+            const base = pg.getViewport({ scale: 1 });
+            const MAX_DIM = 12000; // stay clear of the browser's canvas limits
+            const safe = Math.min(scale, MAX_DIM / Math.max(base.width, base.height));
+            const vp = pg.getViewport({ scale: safe });
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.ceil(vp.width);
+            canvas.height = Math.ceil(vp.height);
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff'; // JPEG has no alpha
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            await pg.render({ canvasContext: ctx, viewport: vp }).promise;
+            const url = canvas.toDataURL('image/jpeg', quality);
+            pg.cleanup();
+            canvas.width = canvas.height = 0;
+            return { b64: url.slice(url.indexOf(',') + 1), w: base.width, h: base.height };
+          },
+          { n, scale: preset.scale, quality: preset.quality },
+        );
+        const img = await out.embedJpg(Buffer.from(tile.b64, 'base64'));
+        const p = out.addPage([tile.w, tile.h]);
+        p.drawImage(img, { x: 0, y: 0, width: tile.w, height: tile.h });
+      }
+      const bytes = await out.save();
+      best = { bytes, preset };
+      if (bytes.length <= maxBytes) break;
+    }
+    return best;
+  } finally {
+    await Promise.race([worker.close().catch(() => {}), new Promise((r) => setTimeout(r, 10000))]);
+    server.close();
+  }
+}
+
+function formatMB(bytes) {
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
 }
 
 // Detect, for every page, the PDF y-coordinate (from the page bottom) where
@@ -382,6 +489,125 @@ try {
       );
     })
     .catch(() => {});
+
+  // Chromium's PDF pipeline mis-rasterizes images it has to clip or scale
+  // heavily at print time: the missing part comes out as a gray band, even
+  // though the element renders correctly on screen and under print emulation.
+  // Fix it by computing what the browser actually shows — the visible
+  // intersection with any clipping ancestor, after object-fit — baking exactly
+  // that into the image at print resolution, and laying the image directly
+  // over the visible rect. Printing is then a plain bitmap blit.
+  const baked = await page.evaluate(async (ratio) => {
+    let count = 0;
+    for (const img of [...document.images]) {
+      const nw = img.naturalWidth;
+      const nh = img.naturalHeight;
+      if (!nw || !nh) continue;
+      const ib = img.getBoundingClientRect();
+      if (ib.width < 2 || ib.height < 2) continue;
+      const cs = getComputedStyle(img);
+      const fit = cs.objectFit;
+      if (fit !== 'cover' && fit !== 'fill') continue; // leave letterboxing modes alone
+
+      // Visible rect: the element box clipped by every clipping ancestor.
+      let vis = { left: ib.left, top: ib.top, right: ib.right, bottom: ib.bottom };
+      let clipper = null;
+      for (let el = img.parentElement; el && el !== document.body; el = el.parentElement) {
+        const ecs = getComputedStyle(el);
+        if (!/hidden|clip|auto|scroll/.test(`${ecs.overflow} ${ecs.overflowX} ${ecs.overflowY}`)) {
+          continue;
+        }
+        const r = el.getBoundingClientRect();
+        vis = {
+          left: Math.max(vis.left, r.left),
+          top: Math.max(vis.top, r.top),
+          right: Math.min(vis.right, r.right),
+          bottom: Math.min(vis.bottom, r.bottom),
+        };
+        clipper = clipper ?? el;
+      }
+      const visW = vis.right - vis.left;
+      const visH = vis.bottom - vis.top;
+      if (visW < 2 || visH < 2) continue;
+
+      // Map the visible rect back onto the source pixels.
+      let s = 1;
+      let ox = 0;
+      let oy = 0;
+      if (fit === 'cover') {
+        s = Math.max(ib.width / nw, ib.height / nh);
+        const [rawX, rawY] = cs.objectPosition.split(' ');
+        const fx = rawX?.endsWith('%') ? parseFloat(rawX) / 100 : 0.5;
+        const fy = rawY?.endsWith('%') ? parseFloat(rawY) / 100 : 0.5;
+        ox = (ib.width - nw * s) * (Number.isFinite(fx) ? fx : 0.5);
+        oy = (ib.height - nh * s) * (Number.isFinite(fy) ? fy : 0.5);
+      } else {
+        s = 1; // fill: the source is stretched onto the box
+      }
+      const toSrc = (dx, dy) =>
+        fit === 'cover'
+          ? [(dx - ox) / s, (dy - oy) / s]
+          : [(dx / ib.width) * nw, (dy / ib.height) * nh];
+      const [sx0, sy0] = toSrc(vis.left - ib.left, vis.top - ib.top);
+      const [sx1, sy1] = toSrc(vis.right - ib.left, vis.bottom - ib.top);
+      const sx = Math.max(0, Math.min(nw, sx0));
+      const sy = Math.max(0, Math.min(nh, sy0));
+      const sw = Math.max(1, Math.min(nw - sx, sx1 - sx0));
+      const sh = Math.max(1, Math.min(nh - sy, sy1 - sy0));
+
+      const outW = Math.min(8000, Math.max(1, Math.round(visW * ratio)));
+      const outH = Math.min(8000, Math.max(1, Math.round(visH * ratio)));
+      const untouched = sw >= nw - 1 && sh >= nh - 1 && nw <= outW * 1.2;
+      if (untouched) continue; // already at print size and fully visible
+
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext('2d');
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
+        // JPEG has no alpha — a transparent logo would come out on black, so
+        // keep any image that carries transparency as PNG.
+        let hasAlpha = false;
+        const { data } = ctx.getImageData(0, 0, outW, outH);
+        for (let i = 3; i < data.length; i += 4) {
+          if (data[i] < 250) {
+            hasAlpha = true;
+            break;
+          }
+        }
+        // throws if the canvas is cross-origin tainted
+        const url = hasAlpha ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.92);
+        img.removeAttribute('srcset');
+        img.removeAttribute('sizes');
+        img.src = url;
+        img.style.setProperty('object-fit', 'fill', 'important');
+        // Lay the bitmap exactly over the area it used to occupy visually, so
+        // nothing has to be clipped away at print time.
+        const anchor = clipper ?? img.parentElement;
+        if (anchor && (visW < ib.width - 1 || visH < ib.height - 1)) {
+          if (getComputedStyle(anchor).position === 'static') {
+            anchor.style.setProperty('position', 'relative', 'important');
+          }
+          const ar = anchor.getBoundingClientRect();
+          img.style.setProperty('position', 'absolute', 'important');
+          img.style.setProperty('left', `${vis.left - ar.left}px`, 'important');
+          img.style.setProperty('top', `${vis.top - ar.top}px`, 'important');
+          img.style.setProperty('right', 'auto', 'important');
+          img.style.setProperty('bottom', 'auto', 'important');
+          img.style.setProperty('width', `${visW}px`, 'important');
+          img.style.setProperty('height', `${visH}px`, 'important');
+        }
+        if (img.decode) await img.decode().catch(() => {});
+        count++;
+      } catch {
+        /* tainted canvas or decode failure: leave the original in place */
+      }
+    }
+    return count;
+  }, 2.5);
+  if (baked) console.log(`Baked ${baked} image(s) to print resolution.`);
 
   await page.waitForTimeout(300);
 
@@ -639,6 +865,7 @@ try {
   // page it closes right below where that page's content ends, so trailing
   // empty space that is not part of the web page (pagination gaps, the final
   // page's tail) stays outside the frame.
+  let livePages = null; // pages still in the document after blank-page removal
   if (opts.frame) {
     let ends = null;
     if (presetEndsPx && presetEndsPx.length === pages.length) {
@@ -660,11 +887,16 @@ try {
     const frameColor = rgb(0.62, 0.62, 0.62);
     const lineWidth = 0.4 * mmPt; // scales with the page size
     const framed = pages.map((_, i) => !ends || ends[i] != null);
-    const lastFramed = framed.lastIndexOf(true);
+    // Drop visually blank pages outright, so they claim neither a frame nor a
+    // page number.
+    for (let i = pages.length - 1; i >= 0; i--) if (!framed[i]) doc.removePage(i);
+    const kept = pages.filter((_, i) => framed[i]);
+    livePages = kept;
+    const keptEnds = ends ? ends.filter((_, i) => framed[i]) : null;
 
-    // The bottom edge carries meaning: a straight rule closes the document,
-    // while a gentle wave says "the page continues overleaf".
-    const drawBottomWave = (p, x0, x1, y) => {
+    // The horizontal edges carry meaning: a straight rule opens or closes the
+    // document, while a gentle wave says the page runs on to the next sheet.
+    const drawWave = (p, x0, x1, y) => {
       const halves = Math.max(2, Math.round((x1 - x0) / (4 * mmPt))); // ~8mm wavelength
       const w = (x1 - x0) / halves;
       const amp = 0.8 * mmPt;
@@ -676,14 +908,9 @@ try {
       p.drawSvgPath(d, { x: x0, y, borderColor: frameColor, borderWidth: lineWidth });
     };
 
-    pages.forEach((p, i) => {
-      const endY = ends?.[i];
+    kept.forEach((p, i) => {
+      const endY = keptEnds?.[i];
       const { width, height } = p.getSize();
-      if (!framed[i]) {
-        // Visually blank page (only background paint): erase it entirely.
-        p.drawRectangle({ x: 0, y: 0, width, height, color: rgb(1, 1, 1) });
-        return;
-      }
       const bottom = endY != null ? Math.max(inset, endY - frameGapPt) : inset;
       if (bottom > inset + 1) {
         // Below the frame is not part of the page — mask background bleed
@@ -704,14 +931,55 @@ try {
         });
       line(inset, bottom, inset, top); // left
       line(right, bottom, right, top); // right
-      line(inset, top, right, top); // top
-      if (i === lastFramed) line(inset, bottom, right, bottom);
-      else drawBottomWave(p, inset, right, bottom);
+      if (i === 0) line(inset, top, right, top);
+      else drawWave(p, inset, right, top); // continued from the previous page
+      if (i === kept.length - 1) line(inset, bottom, right, bottom);
+      else drawWave(p, inset, right, bottom); // continues overleaf
     });
   }
-  await writeFile(output, await doc.save());
 
-  console.log(`Saved: ${output} (${pages.length} pages, ${opts.format})`);
+  // Page numbers sit below the frame, in the margin: they are document
+  // furniture, not part of the captured web page.
+  // Not doc.getPages(): pdf-lib serves that from a cache that removePage()
+  // does not invalidate, so after dropping blank pages it is stale.
+  const finalPages = livePages ?? pages;
+  if (opts.pageNumbers && finalPages.length > 1) {
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const size = 2.8 * mmPt;
+    const numberY = opts.margin * mmPt * 0.36;
+    finalPages.forEach((p, i) => {
+      const label = `${i + 1} / ${finalPages.length}`;
+      p.drawText(label, {
+        x: (p.getWidth() - font.widthOfTextAtSize(label, size)) / 2,
+        y: numberY,
+        size,
+        font,
+        color: rgb(0.45, 0.45, 0.45),
+      });
+    });
+  }
+  let bytes = await doc.save();
+  const pageCount = finalPages.length;
+  let note = '';
+  const limit = opts.maxSize ? opts.maxSize * 1024 * 1024 : null;
+  if (limit && bytes.length > limit) {
+    console.log(
+      `Output is ${formatMB(bytes.length)}, over the ${opts.maxSize}MB limit; compressing...`,
+    );
+    const result = await compressToFit(bytes, limit);
+    if (result) {
+      bytes = result.bytes;
+      note =
+        bytes.length <= limit
+          ? ` — rasterized at ${result.preset.label} to fit; text is no longer selectable`
+          : ` — rasterized at ${result.preset.label}, still over ${opts.maxSize}MB`;
+    }
+  }
+  await writeFile(output, bytes);
+
+  console.log(
+    `Saved: ${output} (${pageCount} pages, ${opts.format}, ${formatMB(bytes.length)})${note}`,
+  );
 } catch (err) {
   console.error(`Error: ${err?.message ?? err}`);
   process.exitCode = 1;
