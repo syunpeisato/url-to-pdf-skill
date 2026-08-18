@@ -69,7 +69,7 @@ node scripts/url-to-pdf.mjs <url> --device pc [-o output.pdf] [options]
 | `--device <pc\|sp>` | `pc` | `pc` = MacBook Pro 14″ width (1512px), `sp` = iPhone 16 width (393px) with mobile emulation (UA/touch) |
 | `--width <px>` | device width | Custom layout width, overrides the device width |
 | `--format <A4\|Letter>` | `A4` | Page size |
-| `--margin <mm>` | `12` | Page margin (the frame is drawn exactly on the content edge) |
+| `--margin <mm>` | `12` | Page margin. The frame sits on the content edge horizontally and keeps a 4mm-equivalent gap above/below the content |
 | `--auth <user:pass>` | none | HTTP Basic auth credentials. Alternatives: `URL_TO_PDF_AUTH` env var, or `http://user:pass@host/...` in the URL |
 | `--wait <ms>` | `0` | Extra wait after load — use `3000` for SPAs that render late |
 | `--timeout <ms>` | `30000` | Navigation timeout |

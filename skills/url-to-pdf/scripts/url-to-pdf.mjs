@@ -307,8 +307,13 @@ const paperHeightMm = opts.landscape ? paper.w : paper.h;
 const pageWidthPx = targetWidth / (1 - (2 * opts.margin) / paperWidthMm);
 const pageHeightPx = (pageWidthPx * paperHeightMm) / paperWidthMm;
 const marginPx = (pageWidthPx - targetWidth) / 2;
-// One "page millimetre" in PDF points (a CSS px prints as 0.75pt).
-const mmPt = (pageWidthPx * 0.75) / paperWidthMm;
+// One "page millimetre" in CSS px / PDF points (a CSS px prints as 0.75pt).
+const pxPerMm = pageWidthPx / paperWidthMm;
+const mmPt = pxPerMm * 0.75;
+// Vertical breathing room between the frame and the content (mm-equivalent):
+// the frame hugs the content horizontally, but keeps this gap above/below.
+const frameGapPx = 4 * pxPerMm;
+const frameGapPt = 4 * mmPt;
 
 const output = path.resolve(opts.output ?? defaultOutput(url, opts.device));
 
@@ -442,7 +447,7 @@ try {
     `,
   });
 
-  const contentHeightPerPagePx = Math.floor(pageHeightPx - 2 * marginPx);
+  const contentHeightPerPagePx = Math.floor(pageHeightPx - 2 * (marginPx + frameGapPx));
 
   if (opts.plan && !opts.breaks) {
     // Pass 1: emit preview tiles + break candidates for the agent to review.
@@ -616,11 +621,12 @@ try {
     }, edges);
   }
 
-  const m = `${marginPx.toFixed(2)}px`;
+  const mSide = `${marginPx.toFixed(2)}px`;
+  const mVert = `${(marginPx + frameGapPx).toFixed(2)}px`;
   const pdfBytes = await page.pdf({
     width: `${pageWidthPx.toFixed(2)}px`,
     height: `${pageHeightPx.toFixed(2)}px`,
-    margin: { top: m, bottom: m, left: m, right: m },
+    margin: { top: mVert, bottom: mVert, left: mSide, right: mSide },
     printBackground: true,
     ...(opts.scale != null ? { scale: opts.scale } : {}),
   });
@@ -637,7 +643,9 @@ try {
     let ends = null;
     if (presetEndsPx && presetEndsPx.length === pages.length) {
       ends = presetEndsPx.map((v) =>
-        v == null ? null : (pageHeightPx - marginPx - Math.min(v, contentHeightPerPagePx)) * 0.75,
+        v == null
+          ? null
+          : (pageHeightPx - marginPx - frameGapPx - Math.min(v, contentHeightPerPagePx)) * 0.75,
       );
     } else {
       try {
@@ -649,7 +657,6 @@ try {
       }
     }
     const inset = opts.margin * mmPt;
-    const pad = 0.8 * mmPt; // descender-safe margin below the detected content end
     pages.forEach((p, i) => {
       const endY = ends?.[i];
       const { width, height } = p.getSize();
@@ -658,7 +665,7 @@ try {
         p.drawRectangle({ x: 0, y: 0, width, height, color: rgb(1, 1, 1) });
         return;
       }
-      const bottom = endY != null ? Math.max(inset, endY - pad) : inset;
+      const bottom = endY != null ? Math.max(inset, endY - frameGapPt) : inset;
       if (bottom > inset + 1) {
         // Below the frame is not part of the page — mask background bleed
         // (e.g. a footer's background color filling the rest of the sheet).
