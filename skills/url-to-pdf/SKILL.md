@@ -28,8 +28,31 @@ If Playwright's Chromium is already installed on this machine, the second comman
 ## Workflow
 
 1. **Ask the user which version to render** (skip if they already said): **PC**(MacBook Pro 14インチ幅, 1512px), **SP**(iPhone 16幅, 393px・モバイルエミュレーション), or **両方**. If the user plans to print the PDF (or asks for larger print output), also offer **A4横**(`--landscape`) — the same layout prints about 1.5× larger than portrait.
-2. Run the script once per requested version with `--device pc` / `--device sp`. When generating both, keep the `-pc.pdf` / `-sp.pdf` suffixes (the default output name already includes them).
-3. On `HTTP 401 Unauthorized`, follow "Authentication (HTTP Basic)" below.
+2. **Pass 1 — analyze.** Run with `--plan`:
+
+   ```bash
+   node scripts/url-to-pdf.mjs <url> --device pc --plan ./pdf-plan
+   ```
+
+   This writes `pdf-plan/plan.json` (break candidates with ids, positions, labels, and `contentHeightPerPagePx`) and `preview-*.png` tiles covering the whole page.
+
+3. **Choose the page breaks — you are the layout editor.** Look at EVERY preview tile, then pick candidate ids so that:
+   - every segment between consecutive breaks (including before the first and after the last) fits within `contentHeightPerPagePx`;
+   - pages start at section/heading boundaries; an image stays with its caption and the text it belongs to;
+   - no segment relies on Chromium splitting it (that is what produces bad cuts).
+
+4. **Pass 2 — render.** Same command plus `--breaks` and `-o`:
+
+   ```bash
+   node scripts/url-to-pdf.mjs <url> --device pc --plan ./pdf-plan --breaks c3,c7,c12 -o out.pdf
+   ```
+
+   If it warns `segment N is taller than one page`, add another break id inside that segment and re-run (pass 2 is fast; iterate until no warnings).
+
+5. **Check the result.** Open the PDF; if a break still looks wrong, adjust the ids and re-run pass 2. When generating both PC and SP, run pass 1/2 per device (`-pc.pdf` / `-sp.pdf` suffixes).
+6. On `HTTP 401 Unauthorized`, follow "Authentication (HTTP Basic)" below.
+
+Quick mode (only when the user explicitly wants a fast rough version): omit `--plan`/`--breaks` — pagination falls back to automatic CSS rules, which may cut cards or large images at page boundaries.
 
 ## Usage
 
