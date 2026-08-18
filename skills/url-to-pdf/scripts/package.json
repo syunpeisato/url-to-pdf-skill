@@ -1,0 +1,13 @@
+{
+  "name": "url-to-pdf-skill-scripts",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^4.10.38",
+    "playwright": "^1.49.0"
+  }
+}

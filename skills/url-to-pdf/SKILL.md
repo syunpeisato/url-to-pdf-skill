@@ -1,0 +1,78 @@
+---
+name: url-to-pdf
+description: Convert a web page URL (public sites and localhost dev servers) into a clean A4 PDF with content-aware page breaks and a thin frame border around the content on every page. Use when the user asks to turn a URL or a web page into a PDF (e.g. "このURLをPDFにして", "save this page as PDF", "PDF化して").
+---
+
+# URL to PDF
+
+Converts a web page into an A4 PDF where:
+
+- content is **not cut mid-element** at page breaks (images, tables, code blocks, headings stay intact),
+- every page has a **thin gray frame** around the content area, and on each page the frame **closes right below where that page's content ends** — whitespace that is not part of the web page (pagination gaps, the final page's tail) stays outside the frame, so the PDF margin is never mistaken for the page's own whitespace,
+- the page is rendered at a real device width — **PC** (MacBook Pro 14″, 1512px) or **SP** (iPhone 16, 393px with mobile emulation) — and the PDF pages keep the chosen aspect ratio (A4 by default) while being sized to that width, so JS-measured layouts, responsive breakpoints, and vw-based sections come out exactly as in a browser,
+- **localhost URLs work** (the script runs on the local machine), e.g. `localhost:3000/access`.
+
+All paths below are relative to this skill's directory.
+
+## First-time setup
+
+Run once inside this skill's `scripts/` directory:
+
+```bash
+npm install
+npx playwright install chromium
+```
+
+If Playwright's Chromium is already installed on this machine, the second command finishes instantly. If `node_modules` already exists, skip `npm install`.
+
+## Workflow
+
+1. **Ask the user which version to render** (skip if they already said): **PC**(MacBook Pro 14インチ幅, 1512px), **SP**(iPhone 16幅, 393px・モバイルエミュレーション), or **両方**. If the user plans to print the PDF (or asks for larger print output), also offer **A4横**(`--landscape`) — the same layout prints about 1.5× larger than portrait.
+2. Run the script once per requested version with `--device pc` / `--device sp`. When generating both, keep the `-pc.pdf` / `-sp.pdf` suffixes (the default output name already includes them).
+3. On `HTTP 401 Unauthorized`, follow "Authentication (HTTP Basic)" below.
+
+## Usage
+
+```bash
+node scripts/url-to-pdf.mjs <url> --device pc [-o output.pdf] [options]
+```
+
+- `<url>` may omit the protocol. `localhost:3000/access` becomes `http://localhost:3000/access`; any other host defaults to `https://`.
+- Default output filename is derived from the URL (e.g. `localhost-access.pdf`) in the current working directory. Prefer passing `-o` with a path the user expects.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-o, --output <file>` | derived from URL + device | Output PDF path |
+| `--device <pc\|sp>` | `pc` | `pc` = MacBook Pro 14″ width (1512px), `sp` = iPhone 16 width (393px) with mobile emulation (UA/touch) |
+| `--width <px>` | device width | Custom layout width, overrides the device width |
+| `--format <A4\|Letter>` | `A4` | Page size |
+| `--margin <mm>` | `12` | Page margin (the frame is drawn exactly on the content edge) |
+| `--auth <user:pass>` | none | HTTP Basic auth credentials. Alternatives: `URL_TO_PDF_AUTH` env var, or `http://user:pass@host/...` in the URL |
+| `--wait <ms>` | `0` | Extra wait after load — use `3000` for SPAs that render late |
+| `--timeout <ms>` | `30000` | Navigation timeout |
+| `--landscape` | off | Landscape (A4横) pages — prints larger on A4 paper; suffix outputs `-yoko.pdf` or similar when generating both orientations |
+| `--no-frame` | off | Skip the frame border |
+| `--scale <0.1-2>` | auto | Print scale; auto-computed so the print layout width equals the device/width setting |
+
+After a successful run the script prints the absolute output path and page count — report that path to the user.
+
+## Authentication (HTTP Basic)
+
+If the script fails with `HTTP 401 Unauthorized`:
+
+1. **Ask the user in the conversation** for the username and password for that page. Never guess credentials, never reuse credentials found in the project, environment, or elsewhere, and do not proceed without the user's answer.
+2. Re-run with the credentials in the `URL_TO_PDF_AUTH` environment variable (preferred over `--auth` — it keeps them out of command history):
+
+   ```bash
+   URL_TO_PDF_AUTH='user:pass' node scripts/url-to-pdf.mjs <url> -o out.pdf
+   ```
+
+3. Do not repeat the password back in your reply, do not write it to any file, and do not persist it anywhere after the run.
+
+## Troubleshooting
+
+- **`Could not connect to http://localhost:...`** — the dev server is not running. Ask the user to start it (or start it yourself if the project is open), then retry.
+- **Blank or half-rendered PDF from an SPA** — retry with `--wait 3000` (or higher).
+- **`HTTP 401 Unauthorized`** — the page is behind HTTP Basic auth; follow "Authentication (HTTP Basic)" above.
+- **Form/cookie/SSO login pages** — not supported; the headless browser has no session cookies. Tell the user this limitation instead of retrying.
+- **A single element taller than one page** (e.g. a huge image) — cannot avoid being split; this is a CSS pagination constraint, not an error.
