@@ -5,7 +5,7 @@
 // - supports localhost URLs (runs on the local machine)
 
 import { chromium } from 'playwright';
-import { PDFDocument, rgb } from 'pdf-lib';
+import { LineCapStyle, PDFDocument, rgb } from 'pdf-lib';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createRequire } from 'node:module';
@@ -657,10 +657,29 @@ try {
       }
     }
     const inset = opts.margin * mmPt;
+    const frameColor = rgb(0.62, 0.62, 0.62);
+    const lineWidth = 0.4 * mmPt; // scales with the page size
+    const framed = pages.map((_, i) => !ends || ends[i] != null);
+    const lastFramed = framed.lastIndexOf(true);
+
+    // The bottom edge carries meaning: a straight rule closes the document,
+    // while a gentle wave says "the page continues overleaf".
+    const drawBottomWave = (p, x0, x1, y) => {
+      const halves = Math.max(2, Math.round((x1 - x0) / (4 * mmPt))); // ~8mm wavelength
+      const w = (x1 - x0) / halves;
+      const amp = 0.8 * mmPt;
+      let d = 'M 0 0';
+      for (let i = 0; i < halves; i++) {
+        // SVG y grows downward, so a negative control point bulges upward.
+        d += ` q ${(w / 2).toFixed(2)} ${(i % 2 ? amp : -amp).toFixed(2)} ${w.toFixed(2)} 0`;
+      }
+      p.drawSvgPath(d, { x: x0, y, borderColor: frameColor, borderWidth: lineWidth });
+    };
+
     pages.forEach((p, i) => {
       const endY = ends?.[i];
       const { width, height } = p.getSize();
-      if (ends && endY == null) {
+      if (!framed[i]) {
         // Visually blank page (only background paint): erase it entirely.
         p.drawRectangle({ x: 0, y: 0, width, height, color: rgb(1, 1, 1) });
         return;
@@ -671,14 +690,23 @@ try {
         // (e.g. a footer's background color filling the rest of the sheet).
         p.drawRectangle({ x: 0, y: 0, width, height: bottom, color: rgb(1, 1, 1) });
       }
-      p.drawRectangle({
-        x: inset,
-        y: bottom,
-        width: width - inset * 2,
-        height: height - inset - bottom,
-        borderColor: rgb(0.62, 0.62, 0.62),
-        borderWidth: 0.4 * mmPt, // scales with the page size
-      });
+      const right = width - inset;
+      const top = height - inset;
+      // Projecting caps overlap at the corners, so the frame reads as one
+      // continuous outline rather than four separate strokes.
+      const line = (x1, y1, x2, y2) =>
+        p.drawLine({
+          start: { x: x1, y: y1 },
+          end: { x: x2, y: y2 },
+          thickness: lineWidth,
+          color: frameColor,
+          lineCap: LineCapStyle.Projecting,
+        });
+      line(inset, bottom, inset, top); // left
+      line(right, bottom, right, top); // right
+      line(inset, top, right, top); // top
+      if (i === lastFramed) line(inset, bottom, right, bottom);
+      else drawBottomWave(p, inset, right, bottom);
     });
   }
   await writeFile(output, await doc.save());

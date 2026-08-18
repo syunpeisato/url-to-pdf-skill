@@ -9,6 +9,7 @@ Converts a web page into an A4 PDF where:
 
 - content is **not cut mid-element** at page breaks (images, tables, code blocks, headings stay intact),
 - every page has a **thin gray frame** around the content area, and on each page the frame **closes right below where that page's content ends** — whitespace that is not part of the web page (pagination gaps, the final page's tail) stays outside the frame, so the PDF margin is never mistaken for the page's own whitespace,
+- the frame's **bottom edge is a gentle wave while the page continues overleaf**, and a straight rule on the final page,
 - the page is rendered at a real device width — **PC** (MacBook Pro 14″, 1512px) or **SP** (iPhone 16, 393px with mobile emulation) — and the PDF pages keep the chosen aspect ratio (A4 by default) while being sized to that width, so JS-measured layouts, responsive breakpoints, and vw-based sections come out exactly as in a browser,
 - **localhost URLs work** (the script runs on the local machine), e.g. `localhost:3000/access`.
 
